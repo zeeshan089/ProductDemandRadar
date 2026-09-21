@@ -1,0 +1,10 @@
+# ProductDemandRadar dependencies (kept deliberately lean).
+#
+# We intentionally avoid pytrends/praw and write thin HTTP clients instead:
+# those wrappers break often, and the underlying protocols are simple.
+
+requests>=2.32.0          # all HTTP traffic
+python-dotenv>=1.0.1      # load secrets from .env
+rich>=13.7.0              # terminal tables, colors, sparklines
+plotly>=5.22.0            # interactive charts embedded into the HTML report
+beautifulsoup4>=4.12.3    # Amazon public-page parsing

@@ -1,0 +1,15 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+
+# Runtime artifacts: database, HTTP cache, generated reports.
+data/*.db
+data/*.db-journal
+data/cache/
+data/reports/
+!data/reports/.gitkeep
