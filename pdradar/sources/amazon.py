@@ -35,6 +35,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from typing import NamedTuple
 
 from bs4 import BeautifulSoup
 
@@ -47,12 +48,44 @@ from .base import SourceAdapter
 log = logging.getLogger(__name__)
 
 # The trailing slash and ?pg=1 are load-bearing; see the module docstring.
-BEST_SELLERS_URL = "https://www.amazon.com/gp/bestsellers/{category}/?pg=1"
-MOVERS_URL = "https://www.amazon.com/gp/movers-and-shakers/{category}/?pg=1"
+BEST_SELLERS_PATH = "https://{domain}/gp/bestsellers/{category}/?pg=1"
+MOVERS_PATH = "https://{domain}/gp/movers-and-shakers/{category}/?pg=1"
 SUGGEST_URL = "https://completion.amazon.com/api/2017/suggestions"
 
 # US marketplace id, required by the autocomplete endpoint.
 US_MARKETPLACE_ID = "ATVPDKIKX0DER"
+US_DOMAIN = "www.amazon.com"
+
+
+class Marketplace(NamedTuple):
+    """One Amazon storefront: where to read listings and suggestions from."""
+
+    domain: str
+    marketplace_id: str
+    lop: str        # locale passed to the autocomplete endpoint
+
+
+# Country -> storefront. Best Sellers pages were verified to render products
+# server-side on every domain here.
+#
+# Autocomplete is a different story: completion.amazon.com answers with
+# suggestions for the US and CA marketplace ids and returns an empty list for
+# the European, Indian and Japanese ones. Those storefronts therefore
+# contribute Best Sellers placement only, which is still genuinely local --
+# just a weaker signal. :meth:`AmazonSource._suggestions` says so in the
+# source status rather than letting the gap pass unexplained.
+MARKETPLACES: dict[str, Marketplace] = {
+    "US": Marketplace(US_DOMAIN, US_MARKETPLACE_ID, "en_US"),
+    "GB": Marketplace("www.amazon.co.uk", "A1F83G8C2ARO7P", "en_GB"),
+    "DE": Marketplace("www.amazon.de", "A1PA6795UKMFR9", "de_DE"),
+    "IN": Marketplace("www.amazon.in", "A21TJRUUN4KGV", "en_IN"),
+    "CA": Marketplace("www.amazon.ca", "A2EUQ1WTGCTBG2", "en_CA"),
+    "JP": Marketplace("www.amazon.co.jp", "A1VC38T7YXB528", "ja_JP"),
+    "FR": Marketplace("www.amazon.fr", "A13V1IB3VIYZZH", "fr_FR"),
+}
+
+#: Marketplaces whose autocomplete actually answers (verified empirically).
+SUGGEST_CAPABLE = frozenset({"US", "CA"})
 
 _PERCENT_RE = re.compile(r"([\d,]+)\s*%")
 _RANK_RE = re.compile(r"#?([\d,]+)")
@@ -63,10 +96,25 @@ class AmazonSource(SourceAdapter):
 
     name = SOURCE_AMAZON
 
-    def __init__(self, settings, storage=None) -> None:
+    def __init__(self, settings, storage=None, geo: str | None = None) -> None:
         # Politeness delay is configuration, so set it before the client exists.
         self.min_interval = settings.amazon.delay_seconds
-        super().__init__(settings, storage)
+        super().__init__(settings, storage, geo=geo)
+
+    # -- marketplace --------------------------------------------------------
+    @property
+    def marketplace(self) -> Marketplace:
+        """Storefront for this run's country, falling back to the US one."""
+        return MARKETPLACES.get(self.country_code, MARKETPLACES["US"])
+
+    @property
+    def is_local_marketplace(self) -> bool:
+        """Whether the storefront in use actually matches the run's country.
+
+        False means the numbers are US data shown under a non-US scope, which
+        the report labels explicitly instead of passing off as local.
+        """
+        return bool(self.country_code) and self.country_code in MARKETPLACES
 
     def default_headers(self) -> dict[str, str]:
         return {
@@ -92,15 +140,16 @@ class AmazonSource(SourceAdapter):
         Suggestion *order* is demand-ranked, so a topic appearing high in its
         own category's suggestions indicates real shopper interest.
         """
+        market = self.marketplace
         try:
             data = self.client.get_json(
                 SUGGEST_URL,
                 params={
                     "alias": "aps",
                     "prefix": prefix,
-                    "mid": US_MARKETPLACE_ID,
+                    "mid": market.marketplace_id,
                     "client-info": "amazon-search-ui",
-                    "lop": "en_US",
+                    "lop": market.lop,
                     "site-variant": "desktop",
                     "limit": 10,
                 },
@@ -175,7 +224,7 @@ class AmazonSource(SourceAdapter):
             link = cell.select_one("a.a-link-normal[href]")
             href = link["href"] if link else ""
             if href.startswith("/"):
-                href = f"https://www.amazon.com{href}"
+                href = f"https://{self.marketplace.domain}{href}"
 
             items.append(
                 {"title": title, "rank": rank, "percent": percent, "url": href}
@@ -193,6 +242,18 @@ class AmazonSource(SourceAdapter):
         topics are matched against that shared snapshot, so adding topics does
         not add requests.
         """
+        country = self.country_code
+        if country and not self.is_local_marketplace:
+            self.note(
+                f"no Amazon marketplace mapped for {country}; "
+                "showing US Amazon data"
+            )
+        elif self.is_local_marketplace and country not in SUGGEST_CAPABLE:
+            self.note(
+                f"{self.marketplace.domain}: Best Sellers only "
+                "(autocomplete is unavailable for this marketplace)"
+            )
+
         listings = self._collect_listings()
         signals: list[Signal] = []
 
@@ -257,6 +318,8 @@ class AmazonSource(SourceAdapter):
                         "suggestions": suggestions[:8],
                         "suggestion_score": round(suggestion_score, 2),
                         "evidence": evidence,
+                        "marketplace": self.marketplace.domain,
+                        "marketplace_is_local": self.is_local_marketplace,
                     },
                 )
             )
@@ -264,15 +327,16 @@ class AmazonSource(SourceAdapter):
 
     def _collect_listings(self) -> list[dict]:
         """Fetch Best Sellers (and optionally Movers & Shakers) per category."""
-        pages: list[tuple[str, str, bool]] = [(BEST_SELLERS_URL, "Best Sellers", False)]
+        domain = self.marketplace.domain
+        pages: list[tuple[str, str, bool]] = [(BEST_SELLERS_PATH, "Best Sellers", False)]
         if self.settings.amazon.try_movers:
-            pages.append((MOVERS_URL, "Movers & Shakers", True))
+            pages.append((MOVERS_PATH, "Movers & Shakers", True))
 
         listings: list[dict] = []
         for category in self.settings.amazon.categories:
             for url_template, label, quiet in pages:
                 items = self._fetch_listing(
-                    url_template.format(category=category), quiet=quiet
+                    url_template.format(domain=domain, category=category), quiet=quiet
                 )
                 for item in items:
                     item["category"] = category
@@ -281,7 +345,7 @@ class AmazonSource(SourceAdapter):
                 if self.client.breaker.is_open:
                     self.note("stopping early: Amazon is blocking this session")
                     return listings
-        log.info("amazon: collected %d listing rows", len(listings))
+        log.info("amazon: collected %d listing rows from %s", len(listings), domain)
         return listings
 
     def discover(self, days: int) -> list[str]:

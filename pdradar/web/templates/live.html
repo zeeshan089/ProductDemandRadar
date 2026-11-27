@@ -1,0 +1,38 @@
+{# Live (served) variant of the dashboard.
+
+   It extends the shared page template rather than copying it, so the layout,
+   stylesheet and every section stay identical to the static report that
+   `main.py --output` writes. Only three things differ: the headline names
+   the current region, the header carries the region controls, and the page
+   ships a small script for geolocation and cold-start polling. #}
+{% extends "page.html" %}
+
+{% block title %}Product Demand Radar &mdash; {{ scope_name }}{% endblock %}
+
+{% block headline %}
+<h1 id="scope-heading">
+  <span id="scope-prefix">{{ heading_prefix }}</span>
+  <span id="scope-name">{{ heading_name }}</span>
+</h1>
+{% endblock %}
+
+{% block header_controls %}
+<div class="controls">
+  <button type="button" id="back-worldwide" class="btn"
+          {% if is_worldwide %}hidden{% endif %}>
+    Back to worldwide
+  </button>
+  <button type="button" id="near-me" class="btn btn-primary">
+    <span class="spinner" aria-hidden="true"></span>
+    <span class="btn-label">Demand near me</span>
+  </button>
+</div>
+<p id="near-me-error" class="banner banner-warn" role="alert" hidden></p>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  window.PDR_POLL_FOR_LIVE = {{ 'true' if poll_for_live else 'false' }};
+</script>
+<script src="/static/app.js" defer></script>
+{% endblock %}

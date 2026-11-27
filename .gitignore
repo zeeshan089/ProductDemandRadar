@@ -7,9 +7,10 @@ __pycache__/
 .mypy_cache/
 .DS_Store
 
-# Runtime artifacts: database, HTTP cache, generated reports.
+# Runtime artifacts: database, HTTP cache, logs, generated reports.
 data/*.db
 data/*.db-journal
+data/*.log
 data/cache/
-data/reports/
+data/reports/*
 !data/reports/.gitkeep

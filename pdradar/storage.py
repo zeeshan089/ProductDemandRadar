@@ -38,7 +38,10 @@ CREATE TABLE IF NOT EXISTS runs (
     days         INTEGER NOT NULL,
     started_at   TEXT NOT NULL,
     finished_at  TEXT,
-    statuses     TEXT NOT NULL DEFAULT '[]'
+    statuses     TEXT NOT NULL DEFAULT '[]',
+    -- "" == worldwide; otherwise "US" or "US-CA". The web app keeps one
+    -- snapshot per geo, so this is what separates them.
+    geo          TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS topics (
@@ -64,14 +67,19 @@ CREATE TABLE IF NOT EXISTS signals (
 CREATE INDEX IF NOT EXISTS idx_signals_topic ON signals(topic_key, source);
 CREATE INDEX IF NOT EXISTS idx_signals_run ON signals(run_id);
 
--- One row per (source, topic, day). Re-runs overwrite rather than duplicate.
+-- One row per (source, topic, geo, day). Re-runs overwrite rather than
+-- duplicate. ``geo`` is part of the key because the same topic genuinely has
+-- different curves worldwide and in California -- without it, a "demand near
+-- me" run would overwrite the worldwide curve for that day and the interest
+-- chart would silently blend two different measurements into one line.
 CREATE TABLE IF NOT EXISTS timeseries (
     source     TEXT NOT NULL,
     topic_key  TEXT NOT NULL,
+    geo        TEXT NOT NULL DEFAULT '',
     point_date TEXT NOT NULL,
     value      REAL NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (source, topic_key, point_date)
+    PRIMARY KEY (source, topic_key, geo, point_date)
 );
 
 CREATE TABLE IF NOT EXISTS scores (
@@ -102,6 +110,13 @@ CREATE TABLE IF NOT EXISTS quota_usage (
 );
 """
 
+# Indexes over columns added after the first release. These run *after*
+# :meth:`Storage._migrate`, because on an older database the column they
+# reference does not exist until the migration has added it.
+POST_MIGRATION_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_runs_geo ON runs(geo, started_at);
+"""
+
 
 def _iso(value: datetime | date | None) -> str | None:
     return value.isoformat() if value is not None else None
@@ -118,15 +133,71 @@ class Storage:
         # WAL keeps a long-running dashboard read from blocking a cron write.
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.executescript(POST_MIGRATION_SCHEMA)
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """        Bring an older database up to the current schema.
+
+        ``CREATE TABLE IF NOT EXISTS`` silently does nothing when the table
+        already exists, so columns added after the first release need explicit
+        migration. Pre-existing rows are backfilled with ``geo = ''``, so the
+        first run after upgrading reports topics as NEW once and starts a
+        fresh interest curve. That is a one-off, self-healing cost; the
+        alternative -- guessing which geo old rows were fetched under -- would
+        mislabel real data permanently.
+        """
+        run_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(runs)")
+        }
+        if "geo" not in run_columns:
+            log.info("storage: adding runs.geo column")
+            self.conn.execute(
+                "ALTER TABLE runs ADD COLUMN geo TEXT NOT NULL DEFAULT ''"
+            )
+
+        # ``geo`` belongs in the timeseries primary key, and SQLite cannot
+        # alter a primary key in place, so the table is rebuilt.
+        ts_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(timeseries)")
+        }
+        if ts_columns and "geo" not in ts_columns:
+            log.info("storage: rebuilding timeseries with geo in the primary key")
+            self.conn.executescript(
+                """
+                CREATE TABLE timeseries_migrated (
+                    source     TEXT NOT NULL,
+                    topic_key  TEXT NOT NULL,
+                    geo        TEXT NOT NULL DEFAULT '',
+                    point_date TEXT NOT NULL,
+                    value      REAL NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (source, topic_key, geo, point_date)
+                );
+                INSERT INTO timeseries_migrated
+                    (source, topic_key, geo, point_date, value, updated_at)
+                SELECT source, topic_key, '', point_date, value, updated_at
+                FROM timeseries;
+                DROP TABLE timeseries;
+                ALTER TABLE timeseries_migrated RENAME TO timeseries;
+                """
+            )
 
     # -- runs ---------------------------------------------------------------
     def start_run(self, run: RunResult) -> None:
         """Insert the run row up front so partial results are attributable."""
         self.conn.execute(
-            "INSERT OR REPLACE INTO runs (run_id, mode, seeds, days, started_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (run.run_id, run.mode, json.dumps(run.seeds), run.days, _iso(run.started_at)),
+            "INSERT OR REPLACE INTO runs (run_id, mode, seeds, days, started_at, geo)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                run.run_id,
+                run.mode,
+                json.dumps(run.seeds),
+                run.days,
+                _iso(run.started_at),
+                run.geo,
+            ),
         )
         self.conn.commit()
 
@@ -149,18 +220,48 @@ class Storage:
         )
         self.conn.commit()
 
-    def previous_run_id(self, before_run_id: str) -> str | None:
-        """Most recent completed run that is not ``before_run_id``."""
-        row = self.conn.execute(
-            "SELECT run_id FROM runs WHERE run_id != ? AND finished_at IS NOT NULL"
-            " ORDER BY started_at DESC LIMIT 1",
-            (before_run_id,),
-        ).fetchone()
+    def previous_run_id(self, before_run_id: str, geo: str | None = None) -> str | None:
+        """Most recent completed run that is not ``before_run_id``.
+
+        Args:
+            geo: when given, only consider runs from the same geo scope.
+                Comparing a worldwide leaderboard against a California one
+                would produce meaningless rank movement.
+        """
+        if geo is None:
+            row = self.conn.execute(
+                "SELECT run_id FROM runs WHERE run_id != ? AND finished_at IS NOT NULL"
+                " ORDER BY started_at DESC LIMIT 1",
+                (before_run_id,),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT run_id FROM runs WHERE run_id != ? AND finished_at IS NOT NULL"
+                " AND geo = ? ORDER BY started_at DESC LIMIT 1",
+                (before_run_id, geo),
+            ).fetchone()
         return row["run_id"] if row else None
 
-    def latest_run_id(self) -> str | None:
+    def latest_run_id(self, geo: str | None = None) -> str | None:
+        """Newest run overall, or newest within ``geo`` when given."""
+        if geo is None:
+            row = self.conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT run_id FROM runs WHERE geo = ?"
+                " ORDER BY started_at DESC LIMIT 1",
+                (geo,),
+            ).fetchone()
+        return row["run_id"] if row else None
+
+    def latest_finished_run_id(self, geo: str) -> str | None:
+        """Newest *completed* run for ``geo`` -- what the web app serves."""
         row = self.conn.execute(
-            "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            "SELECT run_id FROM runs WHERE geo = ? AND finished_at IS NOT NULL"
+            " ORDER BY started_at DESC LIMIT 1",
+            (geo,),
         ).fetchone()
         return row["run_id"] if row else None
 
@@ -192,6 +293,7 @@ class Storage:
             finished_at=(
                 datetime.fromisoformat(row["finished_at"]) if row["finished_at"] else None
             ),
+            geo=row["geo"] if "geo" in row.keys() else "",
             statuses=statuses,
         )
         run.scores = self.load_scores(run_id)
@@ -212,8 +314,14 @@ class Storage:
             (topic_key, display_name, now, now),
         )
 
-    def save_signals(self, run_id: str, signals: Iterable[Signal]) -> int:
-        """Persist signals and their timeseries points. Returns rows written."""
+    def save_signals(self, run_id: str, signals: Iterable[Signal], geo: str = "") -> int:
+        """Persist signals and their timeseries points. Returns rows written.
+
+        Args:
+            geo: geo scope the signals were fetched under; stored alongside
+                the timeseries points so curves from different scopes do not
+                overwrite each other.
+        """
         count = 0
         for signal in signals:
             self.upsert_topic(signal.topic_key, signal.topic)
@@ -238,48 +346,65 @@ class Storage:
                 ),
             )
             if signal.series:
-                self.save_timeseries(signal.source, signal.topic_key, signal.series)
+                self.save_timeseries(signal.source, signal.topic_key, signal.series, geo)
             count += 1
         self.conn.commit()
         return count
 
     def save_timeseries(
-        self, source: str, topic_key: str, points: Iterable[TimePoint]
+        self,
+        source: str,
+        topic_key: str,
+        points: Iterable[TimePoint],
+        geo: str = "",
     ) -> None:
         """Upsert trend points; overlapping days from later runs win."""
         now = _iso(utcnow())
         self.conn.executemany(
             """
-            INSERT INTO timeseries (source, topic_key, point_date, value, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(source, topic_key, point_date) DO UPDATE SET
+            INSERT INTO timeseries
+                (source, topic_key, geo, point_date, value, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, topic_key, geo, point_date) DO UPDATE SET
                 value = excluded.value, updated_at = excluded.updated_at
             """,
             [
-                (source, topic_key, p.point_date.isoformat(), float(p.value), now)
+                (source, topic_key, geo, p.point_date.isoformat(), float(p.value), now)
                 for p in points
             ],
         )
 
     def load_timeseries(
-        self, topic_key: str, source: str | None = None, limit_days: int = 120
+        self,
+        topic_key: str,
+        source: str | None = None,
+        limit_days: int = 120,
+        geo: str | None = None,
     ) -> list[TimePoint]:
-        """Load a topic's trend curve, newest ``limit_days`` points."""
+        """Load a topic's trend curve, newest ``limit_days`` points.
+
+        Args:
+            geo: restrict to one geo scope. ``None`` averages across every
+                scope, which is only meaningful when a single scope is in use.
+        """
+        where = ["topic_key = ?"]
+        params: list[Any] = [topic_key]
         if source:
-            rows = self.conn.execute(
-                "SELECT point_date, AVG(value) AS value FROM timeseries"
-                " WHERE topic_key = ? AND source = ?"
-                " GROUP BY point_date ORDER BY point_date DESC LIMIT ?",
-                (topic_key, source, limit_days),
-            ).fetchall()
-        else:
-            # No source filter: average across sources for a blended curve.
-            rows = self.conn.execute(
-                "SELECT point_date, AVG(value) AS value FROM timeseries"
-                " WHERE topic_key = ?"
-                " GROUP BY point_date ORDER BY point_date DESC LIMIT ?",
-                (topic_key, limit_days),
-            ).fetchall()
+            where.append("source = ?")
+            params.append(source)
+        if geo is not None:
+            where.append("geo = ?")
+            params.append(geo)
+        params.append(limit_days)
+
+        # Without a source filter this averages across sources for a blended
+        # curve, which is what the chart falls back to when Trends is absent.
+        rows = self.conn.execute(
+            "SELECT point_date, AVG(value) AS value FROM timeseries"
+            f" WHERE {' AND '.join(where)}"
+            " GROUP BY point_date ORDER BY point_date DESC LIMIT ?",
+            params,
+        ).fetchall()
         points = [
             TimePoint(point_date=date.fromisoformat(r["point_date"]), value=r["value"])
             for r in rows
@@ -369,9 +494,13 @@ class Storage:
             for r in rows
         ]
 
-    def previous_ranks(self, run_id: str) -> dict[str, int]:
-        """Rank-by-topic from the run preceding ``run_id`` (for deltas)."""
-        prev = self.previous_run_id(run_id)
+    def previous_ranks(self, run_id: str, geo: str | None = None) -> dict[str, int]:
+        """Rank-by-topic from the run preceding ``run_id`` (for deltas).
+
+        Args:
+            geo: restrict the comparison to the same geo scope.
+        """
+        prev = self.previous_run_id(run_id, geo=geo)
         if prev is None:
             return {}
         rows = self.conn.execute(
@@ -379,17 +508,35 @@ class Storage:
         ).fetchall()
         return {r["topic_key"]: r["rank"] for r in rows}
 
-    def composite_history(self, topic_key: str, limit: int = 20) -> list[tuple[str, float]]:
-        """``(run_started_at, composite)`` history for a topic, oldest first."""
-        rows = self.conn.execute(
-            """
-            SELECT r.started_at AS ts, s.composite AS composite
-            FROM scores s JOIN runs r ON r.run_id = s.run_id
-            WHERE s.topic_key = ?
-            ORDER BY r.started_at DESC LIMIT ?
-            """,
-            (topic_key, limit),
-        ).fetchall()
+    def composite_history(
+        self, topic_key: str, limit: int = 20, geo: str | None = None
+    ) -> list[tuple[str, float]]:
+        """``(run_started_at, composite)`` history for a topic, oldest first.
+
+        Args:
+            geo: restrict to runs from one geo scope, so a topic's score
+                history is not a mixture of worldwide and regional runs.
+        """
+        if geo is None:
+            rows = self.conn.execute(
+                """
+                SELECT r.started_at AS ts, s.composite AS composite
+                FROM scores s JOIN runs r ON r.run_id = s.run_id
+                WHERE s.topic_key = ?
+                ORDER BY r.started_at DESC LIMIT ?
+                """,
+                (topic_key, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT r.started_at AS ts, s.composite AS composite
+                FROM scores s JOIN runs r ON r.run_id = s.run_id
+                WHERE s.topic_key = ? AND r.geo = ?
+                ORDER BY r.started_at DESC LIMIT ?
+                """,
+                (topic_key, geo, limit),
+            ).fetchall()
         return [(r["ts"], r["composite"]) for r in reversed(rows)]
 
     def run_count(self) -> int:

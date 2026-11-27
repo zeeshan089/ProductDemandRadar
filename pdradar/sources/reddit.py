@@ -39,8 +39,12 @@ class RedditSource(SourceAdapter):
     name = SOURCE_REDDIT
     min_interval = 1.1  # comfortably inside the ~60 req/min allowance
 
-    def __init__(self, settings, storage=None) -> None:
-        super().__init__(settings, storage)
+    def __init__(self, settings, storage=None, geo: str | None = None) -> None:
+        # ``geo`` is accepted for a uniform adapter signature but deliberately
+        # unused: Reddit exposes no reliable free geo-scoping, so its
+        # contribution stays global/English-scoped and the UI labels it as
+        # such rather than implying the mentions are local.
+        super().__init__(settings, storage, geo=geo)
         self._token: str | None = None
 
     def default_headers(self) -> dict[str, str]:

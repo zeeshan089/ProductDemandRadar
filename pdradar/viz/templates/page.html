@@ -1,0 +1,36 @@
+{# Complete standalone document.
+
+   The CLI renders this directly (one self-contained file, charts inlined,
+   no server). The web app's live.html extends it and fills in the blocks,
+   so both modes share one layout and one stylesheet. #}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}Product Demand Radar &mdash; {{ generated }}{% endblock %}</title>
+<style>{{ dashboard_css|safe }}</style>
+{% block head_extra %}{% endblock %}
+<script>{{ plotly_js()|safe }}</script>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="header-row">
+      <div class="header-titles">
+        <div class="eyebrow">Product Demand Radar</div>
+        {% block headline %}
+        <h1>What people are <span>talking about</span> right now</h1>
+        {% endblock %}
+      </div>
+      {% block header_controls %}{% endblock %}
+    </div>
+  </header>
+
+  <div id="dashboard-body">
+{% include "_body.html" %}
+  </div>
+</div>
+{% block scripts %}{% endblock %}
+</body>
+</html>

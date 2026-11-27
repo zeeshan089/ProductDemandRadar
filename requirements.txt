@@ -8,3 +8,12 @@ python-dotenv>=1.0.1      # load secrets from .env
 rich>=13.7.0              # terminal tables, colors, sparklines
 plotly>=5.22.0            # interactive charts embedded into the HTML report
 beautifulsoup4>=4.12.3    # Amazon public-page parsing
+jinja2>=3.1.4             # dashboard templates (CLI export and web app render
+                          # the same ones), and already a plotly dependency
+
+# Web app only (python -m pdradar.web). main.py imports none of these.
+# Refresh scheduling is a plain asyncio loop in pdradar/web/service.py --
+# no APScheduler, and no WebSocket layer for the cold-start poll.
+fastapi>=0.115.0          # routes + lifespan for the background refresh task
+uvicorn[standard]>=0.30.0 # ASGI server
+httpx>=0.27.0             # tests only: fastapi.testclient.TestClient needs it

@@ -40,8 +40,8 @@ class YouTubeSource(SourceAdapter):
     name = SOURCE_YOUTUBE
     min_interval = 0.35  # generous: the API limits by quota, not by rate
 
-    def __init__(self, settings, storage=None) -> None:
-        super().__init__(settings, storage)
+    def __init__(self, settings, storage=None, geo: str | None = None) -> None:
+        super().__init__(settings, storage, geo=geo)
         self._quota_spent = 0
 
     def default_headers(self) -> dict[str, str]:
@@ -87,22 +87,31 @@ class YouTubeSource(SourceAdapter):
         return data
 
     def _search_videos(self, query: str, days: int) -> list[dict]:
-        """Recent videos matching ``query``, most relevant first."""
+        """Recent videos matching ``query``, most relevant first.
+
+        When the run is geo-scoped, ``regionCode`` asks the API to return
+        results as they would be surfaced in that country. It takes an
+        ISO 3166-1 alpha-2 code only, so a subdivision scope such as
+        ``US-CA`` is narrowed to ``US`` -- YouTube has no sub-country
+        targeting on ``search.list``.
+        """
         published_after = (utcnow() - timedelta(days=max(1, days))).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
-        data = self._api_get(
-            "search",
-            {
-                "part": "snippet",
-                "q": query,
-                "type": "video",
-                "order": "relevance",
-                "publishedAfter": published_after,
-                "maxResults": MAX_RESULTS,
-                "relevanceLanguage": "en",
-            },
-        )
+        params = {
+            "part": "snippet",
+            "q": query,
+            "type": "video",
+            "order": "relevance",
+            "publishedAfter": published_after,
+            "maxResults": MAX_RESULTS,
+            "relevanceLanguage": "en",
+        }
+        region = self.country_code
+        if region:
+            params["regionCode"] = region
+
+        data = self._api_get("search", params)
         self._spend(SEARCH_COST)
         return data.get("items", [])
 

@@ -123,6 +123,32 @@ class AmazonSettings:
 
 
 @dataclass(slots=True)
+class WebSettings:
+    """Settings that only apply to the FastAPI web app.
+
+    The web app is deliberately worldwide-first: a public page should open on
+    the global picture, not on whatever country the operator happens to have
+    in ``GOOGLE_TRENDS_GEO``. The CLI keeps its own default.
+    """
+
+    #: Geo scope for the always-on global snapshot. "" == worldwide.
+    default_geo: str = ""
+    #: How often the background loop re-runs the worldwide snapshot.
+    refresh_ttl_minutes: int = 120
+    #: How long a "demand near me" result stays reusable for that geo.
+    geo_cache_ttl_minutes: int = 360
+    #: Bounded run size: this executes unattended, on a shared IP, forever.
+    max_topics: int = 10
+    days: int = 7
+    host: str = "127.0.0.1"
+    port: int = 8000
+    #: Nominatim requires a User-Agent identifying the application, with a
+    #: way to contact whoever runs it. See :mod:`pdradar.geo`.
+    nominatim_user_agent: str = ""
+    nominatim_contact: str = ""
+
+
+@dataclass(slots=True)
 class Settings:
     """Fully resolved runtime configuration."""
 
@@ -134,6 +160,7 @@ class Settings:
     youtube: YouTubeSettings
     reddit: RedditSettings
     amazon: AmazonSettings
+    web: WebSettings = field(default_factory=WebSettings)
 
     # -- derived paths ------------------------------------------------------
     @property
@@ -230,5 +257,18 @@ def load_settings(env_file: str | Path | None = None, project_root: Path | None 
                 "AMAZON_CATEGORIES", ["electronics", "home-garden", "hpc", "beauty"]
             ),
             try_movers=_env_bool("AMAZON_TRY_MOVERS", False),
+        ),
+        web=WebSettings(
+            # Note the "" default: the web app is worldwide unless told
+            # otherwise, independently of the CLI's GOOGLE_TRENDS_GEO.
+            default_geo=os.getenv("WEB_DEFAULT_GEO", "").strip(),
+            refresh_ttl_minutes=_env_int("WORLDWIDE_REFRESH_TTL_MINUTES", 120),
+            geo_cache_ttl_minutes=_env_int("GEO_CACHE_TTL_MINUTES", 360),
+            max_topics=_env_int("WEB_MAX_TOPICS", 10),
+            days=_env_int("WEB_DAYS", 7),
+            host=os.getenv("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1",
+            port=_env_int("WEB_PORT", 8000),
+            nominatim_user_agent=os.getenv("NOMINATIM_USER_AGENT", "").strip(),
+            nominatim_contact=os.getenv("NOMINATIM_CONTACT", "").strip(),
         ),
     )

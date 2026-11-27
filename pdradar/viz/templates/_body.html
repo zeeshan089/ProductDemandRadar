@@ -1,0 +1,89 @@
+{# Everything below the page header.
+
+   This is the unit the web app swaps in place when the visitor switches
+   region, so anything that depends on *which run* is being shown belongs
+   here -- banner, run metadata, every section, and the footer timestamp.
+   The page header is deliberately outside it, because the "Demand near me"
+   button must keep its event listeners and cooldown state across a swap. #}
+{% if banner %}
+<div class="banner banner-{{ banner.tone }}" role="status">
+  {% if banner.tone == 'info' %}<span class="pulse"></span>{% endif %}
+  <span>{{ banner.message }}</span>
+  {% if banner.note %}<span class="banner-note">{{ banner.note }}</span>{% endif %}
+</div>
+{% endif %}
+
+<div class="meta">
+  Generated <b>{{ generated }}</b> &nbsp;·&nbsp; scope <b>{{ scope_name }}</b>
+  &nbsp;·&nbsp; mode <b>{{ run.mode }}</b>
+  &nbsp;·&nbsp; window <b>{{ run.days }} days</b>
+  &nbsp;·&nbsp; run took <b>{{ '%.1f'|format(run.duration_seconds) }}s</b>
+  {% if seeds %}&nbsp;·&nbsp; seeds <b>{{ seeds }}</b>{% endif %}
+</div>
+
+{% if notes %}
+<div class="banner banner-warn" role="note">
+  <span>{{ notes|join(' · ') }}</span>
+</div>
+{% endif %}
+
+<div class="kpis">{{ kpis|safe }}</div>
+
+<section>
+  <div class="section-head"><h2>Hot list</h2>
+    <span class="section-note">composite score blends every live source, then
+    momentum and cross-source agreement</span></div>
+  <div class="panel board-panel">
+    {{ leaderboard|safe }}
+    {{ leaderboard_cards|safe }}
+  </div>
+</section>
+
+<section>
+  <div class="section-head"><h2>Interest over time</h2>
+    <span class="section-note">relative search interest, accumulated across runs</span></div>
+  <div class="panel">{{ chart_interest|safe }}</div>
+</section>
+
+<section>
+  <div class="section-head"><h2>Rising vs. falling</h2>
+    <span class="section-note">recent window compared with the preceding one</span></div>
+  <div class="panel">{{ chart_movers|safe }}</div>
+</section>
+
+<section>
+  <div class="section-head"><h2>Source comparison</h2>
+    <span class="section-note">who is driving each score, and where the sources disagree</span></div>
+  <div class="panel">{{ chart_sources|safe }}</div>
+</section>
+
+<section>
+  <div class="section-head"><h2>Score history</h2>
+    <span class="section-note">run-over-run tracking; grows every time you run the radar</span></div>
+  <div class="panel">{{ chart_history|safe }}</div>
+</section>
+
+<section>
+  <div class="section-head"><h2>Why these ranked</h2>
+    <span class="section-note">real discussions, videos and listings behind the numbers</span></div>
+  {{ evidence|safe }}
+</section>
+
+<section>
+  <div class="section-head"><h2>Source health</h2>
+    <span class="section-note">what was live for this run, and what degraded</span></div>
+  <div class="panel">{{ health|safe }}</div>
+</section>
+
+<footer>
+  {% if live %}
+  {# Say plainly that this is periodically refreshed, not live-streamed.
+     Free-tier rate limits make anything faster dishonest to promise. #}
+  <div class="footer-freshness">
+    Data as of <b>{{ generated }}</b>{% if refresh_minutes %}, refreshes every
+    ~{{ refresh_minutes|humanize_minutes }}{% endif %}
+  </div>
+  {% endif %}
+  run id {{ run.run_id }} &nbsp;·&nbsp; ProductDemandRadar
+  &nbsp;·&nbsp; free sources only
+</footer>

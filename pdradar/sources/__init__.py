@@ -30,7 +30,10 @@ SOURCE_REGISTRY: dict[str, type[SourceAdapter]] = {
 
 
 def build_sources(
-    settings: Settings, storage=None, only: list[str] | None = None
+    settings: Settings,
+    storage=None,
+    only: list[str] | None = None,
+    geo: str | None = None,
 ) -> list[SourceAdapter]:
     """Instantiate the requested adapters in registry (priority) order.
 
@@ -38,10 +41,12 @@ def build_sources(
         settings: runtime configuration.
         storage: optional :class:`~pdradar.storage.Storage` for quota tracking.
         only: restrict to these source names (``--sources`` on the CLI).
+        geo: per-call geo override ("" == worldwide). ``None`` leaves each
+            adapter on the configured default.
     """
     wanted = set(only) if only else set(SOURCE_REGISTRY)
     return [
-        cls(settings, storage)
+        cls(settings, storage, geo=geo)
         for name, cls in SOURCE_REGISTRY.items()
         if name in wanted
     ]

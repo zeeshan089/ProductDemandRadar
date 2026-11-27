@@ -143,6 +143,10 @@ class RunResult:
     days: int
     started_at: datetime
     finished_at: datetime | None = None
+    #: Google Trends geo scope this run was fetched for. "" == worldwide.
+    #: Either a 2-letter country code ("US") or an ISO 3166-2 subdivision
+    #: ("US-CA"); see :mod:`pdradar.geo` for which subdivisions are usable.
+    geo: str = ""
     statuses: list[SourceStatus] = field(default_factory=list)
     signals: list[Signal] = field(default_factory=list)
     scores: list[TopicScore] = field(default_factory=list)

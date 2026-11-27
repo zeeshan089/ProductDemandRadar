@@ -37,9 +37,19 @@ class SourceAdapter(ABC):
     #: Minimum seconds between requests for this source.
     min_interval: float = 1.0
 
-    def __init__(self, settings: Settings, storage: "Storage | None" = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        storage: "Storage | None" = None,
+        geo: str | None = None,
+    ) -> None:
         self.settings = settings
         self.storage = storage
+        #: Per-run geo override. ``None`` means "use whatever the settings
+        #: say", which is what the CLI does; the web app passes an explicit
+        #: scope ("" for worldwide, "US", "US-CA", ...) so one process can
+        #: serve several regions without mutating shared settings.
+        self.geo = geo
         self.client = HttpClient(
             self.name,
             min_interval=self.min_interval,
@@ -66,6 +76,23 @@ class SourceAdapter(ABC):
         """Record a non-fatal problem, surfaced as a 'degraded' detail."""
         log.warning("%s: %s", self.name, message)
         self._notes.append(message)
+
+    # -- geo ----------------------------------------------------------------
+    @property
+    def effective_geo(self) -> str:
+        """Geo scope for this run: the override if set, else the settings."""
+        if self.geo is not None:
+            return self.geo
+        return self.settings.google_trends.geo
+
+    @property
+    def country_code(self) -> str:
+        """Two-letter country of :attr:`effective_geo` ("" when worldwide).
+
+        ``"US-CA"`` and ``"US"`` both yield ``"US"``, which is the granularity
+        sources other than Google Trends can actually work with.
+        """
+        return self.effective_geo.split("-", 1)[0].upper()
 
     # -- required ----------------------------------------------------------
     @abstractmethod

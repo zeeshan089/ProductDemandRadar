@@ -12,6 +12,12 @@ Layout, top to bottom, follows a deliberate visual hierarchy:
 5. Source comparison -- stacked contributions plus a topic x source heatmap.
 6. Evidence cards -- real posts/videos/listings, so scores are auditable.
 7. Source health -- which signals were live for this run.
+
+Layout lives in the Jinja templates next door (``templates/page.html`` and
+``templates/_body.html``); this module stays responsible for the numbers.
+That split is what lets :mod:`pdradar.web` re-render the same dashboard per
+request for a different region without duplicating any of the chart logic --
+both paths call :func:`build_context` and then one of the render functions.
 """
 
 from __future__ import annotations
@@ -19,13 +25,22 @@ from __future__ import annotations
 import html
 import logging
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
+from typing import Sequence
 
 import plotly.graph_objects as go
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
-from ..config import SOURCE_COLORS, SOURCE_GOOGLE_TRENDS, SOURCE_LABELS, Settings
+from ..config import (
+    SOURCE_COLORS,
+    SOURCE_GOOGLE_TRENDS,
+    SOURCE_LABELS,
+    SOURCE_REDDIT,
+    Settings,
+)
 from ..models import (
     DIRECTION_COLORS,
     DIRECTION_COOLING,
@@ -374,7 +389,33 @@ def _move_cell(score: TopicScore) -> str:
     return '<span class="move flat">&mdash;</span>'
 
 
+def _source_chips(score: TopicScore, geo: str = "") -> str:
+    """Per-source score chips for one topic.
+
+    Reddit has no free geo-scoping, so in a regional run its contribution is
+    still global. The chip says so: a silent "Reddit 82" under a heading that
+    reads "Demand in California" would be a straightforward lie.
+    """
+    chips = []
+    for source, value in sorted(
+        score.source_scores.items(), key=lambda kv: kv[1], reverse=True
+    ):
+        color = SOURCE_COLORS.get(source, ACCENT)
+        label = html.escape(SOURCE_LABELS.get(source, source))
+        scope = (
+            '<em class="chip-scope">global</em>'
+            if geo and source == SOURCE_REDDIT
+            else ""
+        )
+        chips.append(
+            f'<span class="chip" style="background:{color}22;color:{color}">'
+            f"{label} {value:.0f}{scope}</span>"
+        )
+    return "".join(chips)
+
+
 def _leaderboard(run: RunResult, limit: int = 20) -> str:
+    """The desktop leaderboard table (>= 640px; see :func:`_leaderboard_cards`)."""
     if not run.scores:
         return _empty_state(
             "No topics scored",
@@ -384,14 +425,7 @@ def _leaderboard(run: RunResult, limit: int = 20) -> str:
 
     rows = []
     for score in run.scores[:limit]:
-        source_chips = "".join(
-            f'<span class="chip" style="background:{SOURCE_COLORS.get(s, ACCENT)}22;'
-            f'color:{SOURCE_COLORS.get(s, ACCENT)}">'
-            f"{html.escape(SOURCE_LABELS.get(s, s))} {value:.0f}</span>"
-            for s, value in sorted(
-                score.source_scores.items(), key=lambda kv: kv[1], reverse=True
-            )
-        )
+        source_chips = _source_chips(score, run.geo)
         rank_class = "rank top3" if score.rank <= 3 else "rank"
         rows.append(
             f"""
@@ -414,17 +448,82 @@ def _leaderboard(run: RunResult, limit: int = 20) -> str:
             """
         )
 
+    # The fixed-width score/sparkline/momentum columns add up to roughly
+    # 700px, which still overflows a 768px tablet once page padding is
+    # taken off. Cards take over below 640px; in the band between, the
+    # scroll wrapper keeps the overflow inside the panel.
     return f"""
-    <table class="board">
-      <thead>
-        <tr>
-          <th>#</th><th>Product / Topic</th><th>Score</th><th>Trend</th>
-          <th>Momentum</th><th>Direction</th><th>Move</th><th>Agreement</th>
-        </tr>
-      </thead>
-      <tbody>{"".join(rows)}</tbody>
-    </table>
+    <div class="table-scroll board-scroll">
+      <table class="board">
+        <thead>
+          <tr>
+            <th>#</th><th>Product / Topic</th><th>Score</th><th>Trend</th>
+            <th>Momentum</th><th>Direction</th><th>Move</th><th>Agreement</th>
+          </tr>
+        </thead>
+        <tbody>{"".join(rows)}</tbody>
+      </table>
+    </div>
     """
+
+
+def _leaderboard_cards(run: RunResult, limit: int = 20) -> str:
+    """The same leaderboard as a stacked card list, for narrow viewports.
+
+    A table with fixed-width score, sparkline, momentum, move and agreement
+    columns cannot fit a 375px phone: hiding columns (what the old 760px
+    breakpoint did) drops information without fixing the overflow. Stacking
+    instead keeps every field and needs no horizontal scrolling.
+
+    The markup reuses the ``.card`` visual language already established by
+    the evidence section, and the row internals -- sparkline, direction
+    badge, rank move, source chips -- are the exact same helpers the table
+    uses, so the two views cannot drift apart.
+    """
+    if not run.scores:
+        return ""
+
+    cards = []
+    for score in run.scores[:limit]:
+        rank_class = "bc-rank top3" if score.rank <= 3 else "bc-rank"
+        cards.append(
+            f"""
+            <li class="card board-card">
+              <div class="bc-head">
+                <span class="{rank_class}">{score.rank}</span>
+                <span class="bc-name">{html.escape(score.display_name)}</span>
+                {_move_cell(score)}
+              </div>
+              <div class="bc-score">
+                <span class="bc-score-value">{score.composite:.1f}</span>
+                <span class="bc-score-unit">/ 100</span>
+                <div class="score-bar">
+                  <span style="width:{max(score.composite, 1):.0f}%"></span>
+                </div>
+              </div>
+              <div class="bc-metrics">
+                <div class="bc-metric">
+                  <span class="bc-label">Trend</span>
+                  <span class="bc-value">{_svg_sparkline(score.sparkline, width=88, height=24)}</span>
+                </div>
+                <div class="bc-metric">
+                  <span class="bc-label">Momentum</span>
+                  <span class="bc-value bc-num">{score.momentum_pct:+.0f}%</span>
+                </div>
+                <div class="bc-metric">
+                  <span class="bc-label">Direction</span>
+                  <span class="bc-value">{_direction_badge(score)}</span>
+                </div>
+                <div class="bc-metric">
+                  <span class="bc-label">Agreement</span>
+                  <span class="bc-value bc-num">{score.confidence * 100:.0f}%</span>
+                </div>
+              </div>
+              <div class="chips">{_source_chips(score, run.geo)}</div>
+            </li>
+            """
+        )
+    return f'<ol class="board-cards">{"".join(cards)}</ol>'
 
 
 def _evidence_cards(run: RunResult, limit: int = 6) -> str:
@@ -504,12 +603,17 @@ def _source_health(run: RunResult, settings: Settings) -> str:
         """
         for s in run.statuses
     )
+    # Seven columns will not fit a phone and this one is not worth converting
+    # to cards, so it degrades to a horizontal scroll inside its own box
+    # rather than stretching the page.
     return f"""
-    <table class="health">
-      <thead><tr><th>Source</th><th>State</th><th>Signals</th><th>Requests</th>
-      <th>Time</th><th>Weight</th><th>Detail</th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="health">
+        <thead><tr><th>Source</th><th>State</th><th>Signals</th><th>Requests</th>
+        <th>Time</th><th>Weight</th><th>Detail</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+    </div>
     """
 
 
@@ -593,8 +697,243 @@ ul.ev a:hover{color:#4cc9f0;text-decoration:underline}
 .empty-detail{color:#8b95ab;font-size:13px;max-width:520px;margin:0 auto}
 footer{color:#5d6679;font-size:12px;text-align:center;padding-top:20px;
   border-top:1px solid #1b2238;margin-top:30px}
-@media(max-width:760px){h1{font-size:30px}.sparkcell,.conf,.movecell{display:none}}
+.footer-freshness{color:#8b95ab;margin-bottom:6px}
+.footer-freshness b{color:#c5cddd;font-weight:600}
+
+/* Any table we did not convert to cards degrades to its own scroll area
+   instead of forcing the whole page sideways. */
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.health{min-width:620px}
+.board{min-width:700px}
+
+/* --- header controls (web app only) ------------------------------------ */
+.header-row{display:flex;justify-content:space-between;align-items:flex-end;
+  gap:16px;flex-wrap:wrap}
+/* An explicit display on .btn/.banner beats the user-agent [hidden] rule,
+   so the attribute has to be honoured here or "hidden" elements still show. */
+[hidden]{display:none!important}
+.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+/* 44px min height: Apple's and Google's minimum comfortable touch target. */
+.btn{min-height:44px;display:inline-flex;align-items:center;justify-content:center;
+  gap:8px;padding:0 18px;border-radius:12px;border:1px solid #2c3550;
+  background:linear-gradient(180deg,#1b2440,#151c33);color:#e8ecf5;
+  font:inherit;font-size:14px;font-weight:600;cursor:pointer;
+  -webkit-tap-highlight-color:transparent;transition:border-color .15s,background .15s}
+.btn:hover:not(:disabled){border-color:#4cc9f0;background:#1d2747}
+.btn:focus-visible{outline:2px solid #4cc9f0;outline-offset:2px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn-primary{border-color:#4cc9f055;background:linear-gradient(180deg,#14304a,#122942)}
+.btn .spinner{width:14px;height:14px;border-radius:50%;
+  border:2px solid #ffffff33;border-top-color:#4cc9f0;display:none;
+  animation:spin .7s linear infinite}
+.btn.is-busy .spinner{display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+.scope-pill{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;
+  border-radius:12px;background:#1b2238;border:1px solid #242c45;
+  color:#8b95ab;font-size:12.5px}
+.scope-pill b{color:#e8ecf5;font-weight:600;margin-left:6px}
+
+/* --- banners ------------------------------------------------------------ */
+.banner{display:flex;align-items:center;gap:10px;margin:0 0 18px;padding:12px 16px;
+  border-radius:12px;font-size:13.5px;border:1px solid;line-height:1.45}
+.banner-info{background:#14243a;border-color:#2a6ea855;color:#c5dcf0}
+.banner-warn{background:#2a2113;border-color:#ffc94d44;color:#f0dfb4}
+.banner .pulse{width:9px;height:9px;border-radius:50%;background:#4cc9f0;
+  flex:none;animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.35}50%{opacity:1}}
+.banner-note{margin-left:auto;color:inherit;opacity:.75;font-size:12px}
+
+/* --- leaderboard as cards (narrow viewports) ---------------------------- */
+.board-cards{display:none;list-style:none;margin:0;padding:0;gap:10px}
+.board-card{display:flex;flex-direction:column;gap:11px;padding:14px 15px}
+.bc-head{display:flex;align-items:center;gap:10px}
+.bc-rank{font-variant-numeric:tabular-nums;font-weight:700;font-size:13px;
+  color:#8b95ab;background:#1b2238;border:1px solid #242c45;border-radius:9px;
+  min-width:30px;height:30px;display:inline-flex;align-items:center;
+  justify-content:center;flex:none}
+.bc-rank.top3{color:#ffc94d;border-color:#ffc94d44;background:#ffc94d14}
+.bc-name{font-weight:650;font-size:16px;flex:1;min-width:0;line-height:1.25}
+.bc-score{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.bc-score-value{font-size:30px;font-weight:700;line-height:1;
+  font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.bc-score-unit{color:#5d6679;font-size:12px}
+.bc-score .score-bar{flex-basis:100%;margin-top:3px}
+.bc-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:10px 12px;border-top:1px solid #1b2238;padding-top:11px}
+.bc-metric{display:flex;flex-direction:column;gap:4px;min-width:0}
+.bc-label{color:#8b95ab;font-size:10px;letter-spacing:.12em;
+  text-transform:uppercase;font-weight:600}
+.bc-value{display:flex;align-items:center;min-height:24px}
+.bc-num{font-variant-numeric:tabular-nums;font-weight:600;font-size:14.5px}
+.chip-scope{font-style:normal;opacity:.7;margin-left:4px;font-size:9.5px;
+  text-transform:uppercase;letter-spacing:.06em}
+
+@media(max-width:760px){
+  h1{font-size:30px}
+  .wrap{padding:0 16px}
+  .cards{grid-template-columns:1fr}
+}
+
+/* Below 640px the table is replaced outright, not just thinned out. */
+@media(max-width:639.98px){
+  .board-scroll{display:none}
+  .board-cards{display:flex;flex-direction:column}
+  .board-panel{background:none;border:none;padding:0}
+  /* Baseline-aligned heading + note need a full line each down here,
+     otherwise the h2 wraps into a narrow column beside the note. */
+  .section-head{flex-direction:column;align-items:flex-start;gap:3px}
+  header{padding:28px 0 20px}
+  h1{font-size:26px}
+  .header-row{align-items:stretch}
+  .controls{width:100%}
+  .controls .btn{flex:1 1 auto}
+  ul.ev a{min-height:44px;display:flex;align-items:center}
+  .kpi-value{font-size:23px}
+}
 """
+
+
+# --- templating -------------------------------------------------------------
+TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+
+#: Fragment rendered on its own by the web app when swapping regions in place.
+BODY_TEMPLATE = "_body.html"
+#: Whole document, used by the CLI.
+PAGE_TEMPLATE = "page.html"
+
+
+def build_environment(extra_dirs: Sequence[Path] = ()) -> Environment:
+    """Jinja environment for the dashboard templates.
+
+    Args:
+        extra_dirs: searched before the built-in directory, which is how
+            :mod:`pdradar.web` adds its live-mode page without forking any
+            of the shared partials.
+    """
+    loader = FileSystemLoader([str(d) for d in (*extra_dirs, TEMPLATE_DIR)])
+    env = Environment(
+        loader=loader,
+        autoescape=select_autoescape(["html"]),
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    env.globals["dashboard_css"] = CSS
+    # A callable, not a string: get_plotlyjs() is a ~4 MB bundle and only the
+    # full-page template ever needs it, never a swapped-in fragment.
+    env.globals["plotly_js"] = plotly_js
+    env.filters["humanize_minutes"] = humanize_minutes
+    return env
+
+
+def humanize_minutes(minutes: int) -> str:
+    """Render a refresh cadence the way a person would say it ("2h", "45 min")."""
+    if minutes <= 0:
+        return ""
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes / 60.0
+    return f"{hours:.0f}h" if abs(hours - round(hours)) < 0.05 else f"{hours:.1f}h"
+
+
+_DEFAULT_ENV: Environment | None = None
+
+
+def default_environment() -> Environment:
+    """Module-level environment, built once (templates are read from disk)."""
+    global _DEFAULT_ENV
+    if _DEFAULT_ENV is None:
+        _DEFAULT_ENV = build_environment()
+    return _DEFAULT_ENV
+
+
+def scope_label(geo: str) -> str:
+    """Human name for a geo scope when nothing better is known."""
+    return "Worldwide" if not geo else geo
+
+
+def build_context(
+    run: RunResult,
+    settings: Settings,
+    storage: Storage,
+    *,
+    scope_name: str | None = None,
+    **extra: object,
+) -> dict[str, object]:
+    """Assemble everything a dashboard template needs.
+
+    Every visual block is produced by the same helper the static report has
+    always used, so the CLI file and the live page are rendered from one set
+    of numbers and cannot disagree.
+
+    Args:
+        run: the completed run to visualize.
+        settings: source weights, for the health table.
+        storage: read access to stored history for the time-series charts.
+        scope_name: display name for the geo scope ("California, United
+            States"); falls back to the raw code.
+        extra: merged into the context, for live-mode-only flags.
+    """
+    seeds = ", ".join(run.seeds[:8]) + (" ..." if len(run.seeds) > 8 else "")
+    generated_at = run.finished_at or run.started_at
+
+    context: dict[str, object] = {
+        "run": run,
+        "settings": settings,
+        "generated": generated_at.strftime("%b %d, %Y at %H:%M UTC"),
+        "generated_iso": generated_at.isoformat(),
+        "seeds": seeds.strip(),
+        "geo": run.geo,
+        "scope_name": scope_name or scope_label(run.geo),
+        # Pre-rendered HTML blocks. Templates mark these |safe; they are
+        # built here rather than in Jinja because they are charts and
+        # measured values, not layout.
+        "kpis": _kpi_strip(run),
+        "leaderboard": _leaderboard(run),
+        "leaderboard_cards": _leaderboard_cards(run),
+        "chart_interest": chart_interest_over_time(run.scores, storage),
+        "chart_movers": chart_rising_falling(run.scores),
+        "chart_sources": chart_source_comparison(run.scores),
+        "chart_history": chart_score_history(run.scores, storage),
+        "evidence": _evidence_cards(run),
+        "health": _source_health(run, settings),
+        # Live-mode defaults, overridden by the web app.
+        "live": False,
+        "is_demo": False,
+        "banner": None,
+        "refresh_minutes": 0,
+        "notes": [],
+    }
+    context.update(extra)
+    return context
+
+
+def render_body(context: dict[str, object], env: Environment | None = None) -> str:
+    """Render just the dashboard content, for in-place region swaps."""
+    return (env or default_environment()).get_template(BODY_TEMPLATE).render(**context)
+
+
+def render_page(
+    context: dict[str, object],
+    env: Environment | None = None,
+    template: str = PAGE_TEMPLATE,
+) -> str:
+    """Render a complete document.
+
+    Args:
+        template: the page to render. The web app passes its own, which
+            extends :data:`PAGE_TEMPLATE` rather than replacing it.
+    """
+    return (env or default_environment()).get_template(template).render(**context)
+
+
+@lru_cache(maxsize=1)
+def plotly_js() -> str:
+    """The inlined plotly bundle.
+
+    Cached: it is roughly 4 MB read from the installed package, and the web
+    app renders full pages repeatedly.
+    """
+    return get_plotlyjs()
 
 
 def render_dashboard(
@@ -612,80 +951,6 @@ def render_dashboard(
     stamp = run.started_at.strftime("%Y%m%d-%H%M%S")
     path = output_path or settings.reports_dir / f"radar-{stamp}.html"
 
-    seeds = ", ".join(run.seeds[:8]) + (" ..." if len(run.seeds) > 8 else "")
-    generated = (run.finished_at or run.started_at).strftime("%b %d, %Y at %H:%M UTC")
-
-    document = f"""<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Product Demand Radar &mdash; {generated}</title>
-<style>{CSS}</style>
-<script>{get_plotlyjs()}</script>
-</head><body>
-<div class="wrap">
-  <header>
-    <div class="eyebrow">Product Demand Radar</div>
-    <h1>What people are <span>talking about</span> right now</h1>
-    <div class="meta">
-      Generated <b>{generated}</b> &nbsp;·&nbsp; mode <b>{html.escape(run.mode)}</b>
-      &nbsp;·&nbsp; window <b>{run.days} days</b>
-      &nbsp;·&nbsp; run took <b>{run.duration_seconds:.1f}s</b>
-      {f"&nbsp;·&nbsp; seeds <b>{html.escape(seeds)}</b>" if seeds.strip() else ""}
-    </div>
-  </header>
-
-  <div class="kpis">{_kpi_strip(run)}</div>
-
-  <section>
-    <div class="section-head"><h2>Hot list</h2>
-      <span class="section-note">composite score blends every live source, then
-      momentum and cross-source agreement</span></div>
-    <div class="panel">{_leaderboard(run)}</div>
-  </section>
-
-  <section>
-    <div class="section-head"><h2>Interest over time</h2>
-      <span class="section-note">relative search interest, accumulated across runs</span></div>
-    <div class="panel">{chart_interest_over_time(run.scores, storage)}</div>
-  </section>
-
-  <section>
-    <div class="section-head"><h2>Rising vs. falling</h2>
-      <span class="section-note">recent window compared with the preceding one</span></div>
-    <div class="panel">{chart_rising_falling(run.scores)}</div>
-  </section>
-
-  <section>
-    <div class="section-head"><h2>Source comparison</h2>
-      <span class="section-note">who is driving each score, and where the sources disagree</span></div>
-    <div class="panel">{chart_source_comparison(run.scores)}</div>
-  </section>
-
-  <section>
-    <div class="section-head"><h2>Score history</h2>
-      <span class="section-note">run-over-run tracking; grows every time you run the radar</span></div>
-    <div class="panel">{chart_score_history(run.scores, storage)}</div>
-  </section>
-
-  <section>
-    <div class="section-head"><h2>Why these ranked</h2>
-      <span class="section-note">real discussions, videos and listings behind the numbers</span></div>
-    {_evidence_cards(run)}
-  </section>
-
-  <section>
-    <div class="section-head"><h2>Source health</h2>
-      <span class="section-note">what was live for this run, and what degraded</span></div>
-    <div class="panel">{_source_health(run, settings)}</div>
-  </section>
-
-  <footer>run id {html.escape(run.run_id)} &nbsp;·&nbsp; ProductDemandRadar
-  &nbsp;·&nbsp; free sources only</footer>
-</div>
-</body></html>
-"""
-
-    path.write_text(document, encoding="utf-8")
+    path.write_text(render_page(build_context(run, settings, storage)), encoding="utf-8")
     log.info("dashboard written: %s", path)
     return path

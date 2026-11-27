@@ -54,8 +54,8 @@ class GoogleTrendsSource(SourceAdapter):
     # Trends blocks fast callers quickly; ~2.5s between calls is sustainable.
     min_interval = 2.5
 
-    def __init__(self, settings, storage=None) -> None:
-        super().__init__(settings, storage)
+    def __init__(self, settings, storage=None, geo: str | None = None) -> None:
+        super().__init__(settings, storage, geo=geo)
         self._cookies_warm = False
 
     def default_headers(self) -> dict[str, str]:
@@ -76,7 +76,7 @@ class GoogleTrendsSource(SourceAdapter):
         """
         if self._cookies_warm and not force:
             return
-        geo = self.settings.google_trends.geo
+        geo = self.effective_geo
         try:
             # Never cached: the point is a live Set-Cookie header.
             self.client.get_text(
@@ -111,11 +111,34 @@ class GoogleTrendsSource(SourceAdapter):
         return "today 5-y"
 
     def _explore(self, terms: list[str], days: int) -> list[dict]:
-        """Request widget tokens for ``terms`` (max 5)."""
+        """Request widget tokens for ``terms`` (max 5).
+
+        Trends validates ``geo`` strictly and answers an unrecognised code
+        with HTTP 400 rather than falling back, so a subdivision it dislikes
+        is downgraded to its country once and the run continues. See
+        :data:`pdradar.geo.TRENDS_SUBDIVISION_COUNTRIES` for why that happens
+        even for codes that look perfectly valid.
+        """
+        try:
+            return self._explore_with_geo(terms, days, self.effective_geo)
+        except SourceUnavailableError as exc:
+            country = self.country_code
+            if "HTTP 400" not in str(exc) or not country or country == self.effective_geo:
+                raise
+            self.note(
+                f"Trends rejected geo '{self.effective_geo}'; "
+                f"falling back to country '{country}'"
+            )
+            self.geo = country
+            self._cookies_warm = False
+            return self._explore_with_geo(terms, days, country)
+
+    def _explore_with_geo(self, terms: list[str], days: int, geo: str) -> list[dict]:
+        """One explore call against an explicit geo scope."""
         settings = self.settings.google_trends
         payload = {
             "comparisonItem": [
-                {"keyword": term, "geo": settings.geo, "time": self._timeframe(days)}
+                {"keyword": term, "geo": geo, "time": self._timeframe(days)}
                 for term in terms
             ],
             "category": 0,
@@ -276,7 +299,7 @@ class GoogleTrendsSource(SourceAdapter):
                         extra={
                             "related_queries": related,
                             "top_rising_growth_pct": top_growth,
-                            "geo": self.settings.google_trends.geo or "worldwide",
+                            "geo": self.effective_geo or "worldwide",
                             "points": len(points),
                         },
                     )
@@ -287,9 +310,14 @@ class GoogleTrendsSource(SourceAdapter):
         """Candidate topics from Google's daily trending searches RSS feed.
 
         The RSS feed is keyless, stable and cheap -- a much better discovery
-        entry point than scraping the trending page.
+        entry point than scraping the trending page. It accepts ISO 3166-2
+        subdivisions as well as countries and genuinely varies by region.
+
+        There is no worldwide trending feed: ``geo`` is mandatory, so a
+        worldwide run seeds discovery from the US feed and lets the other
+        sources broaden it. The *scoring* is still worldwide.
         """
-        geo = self.settings.google_trends.geo or "US"
+        geo = self.effective_geo or "US"
         try:
             body = self.client.get_text(TRENDING_RSS, params={"geo": geo})
         except (SourceUnavailableError, RateLimitedError, BlockedError) as exc:
